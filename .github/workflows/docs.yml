@@ -38,11 +38,11 @@ jobs:
         run: |
           cmake -S . -B build \
             -DBUILD_TESTING=OFF \
-            -DMINITELNET_BUILD_EXAMPLES=OFF \
-            -DMINITELNET_BUILD_DOCS=ON
+            -DMINI9P_BUILD_EXAMPLES=OFF \
+            -DMINI9P_BUILD_DOCS=ON
 
       - name: Build documentation
-        run: cmake --build build --target minitelnet_docs
+        run: cmake --build build --target mini9p_docs
 
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v4
