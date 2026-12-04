@@ -10,11 +10,15 @@ option(MINI9P_BUILD_EXAMPLES "Build mini9p examples" ON)
 option(MINI9P_BUILD_DOCS "Build mini9p docs" ON)
 
 add_library(mini9p
-    mini9p.c
+    mini9p.c 
+    mini9p-pool.c
+    mini9p-request.c
+    mini9p-response.c
+    mini9p-vfs.c
 )
 
 target_include_directories(mini9p
-    PUBLIC . 
+    PUBLIC include/
 )
 
 target_compile_options(mini9p PRIVATE

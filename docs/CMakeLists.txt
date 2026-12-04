@@ -14,7 +14,7 @@ set(DOXYGEN_QUIET YES)
 
 # Doxygen XML, not Doxygen HTML, is the input to Breathe.
 doxygen_add_docs(mini9p_doxygen
-    "${PROJECT_SOURCE_DIR}/mini9p.h"
+    "${PROJECT_SOURCE_DIR}/include/mini9p.h"
     COMMENT "Generate mini9p Doxygen XML"
 )
 
