@@ -21,4 +21,5 @@ function(add_mini9p_test name)
     add_dependencies(mini9p_tests test_${name})
 endfunction()
 
-add_mini9p_test(mini9p test_mini9p.c)
+add_mini9p_test(basic test_basic.c)
+add_mini9p_test(async test_async.c)

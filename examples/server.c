@@ -23,45 +23,56 @@ struct demo {
 	int failed;
 };
 
-static struct demo *device(struct m9p_fid *fd) {
-	return fd->node->ctx->userdata;
+static void demo_open(struct m9p_tag *tag, uint8_t mode) {
+	(void) mode;
+	tag->fid->userdata = tag->ctx->userdata;
+	m9p_ropen(tag, 0);
 }
 
-static const char *read_text(const char *text, uint64_t offset,
-                             uint32_t count, uint8_t *data, uint32_t *read) {
+static void read_text(struct m9p_tag *tag, const char *text,
+                      uint64_t offset, uint32_t count) {
 	size_t len = strlen(text);
-	*read = 0;
-	if (offset >= len)
-		return NULL;
+	if (offset >= len) {
+		m9p_rread(tag, (const uint8_t *) "", 0);
+		return;
+	}
 	len -= (size_t) offset;
 	if (len > count)
 		len = count;
-	memcpy(data, text + (size_t) offset, len);
-	*read = (uint32_t) len;
-	return NULL;
+	m9p_rread(tag, (const uint8_t *) text + (size_t) offset,
+	          (uint32_t) len);
 }
 
-static const char *demo_read(struct m9p_fid *fd, uint64_t offset,
-                             uint32_t count, uint8_t *data, uint32_t *read) {
-	struct demo *d = device(fd);
+static void demo_read(struct m9p_tag *tag, uint64_t offset,
+                      uint32_t count) {
+	struct m9p_fid *fd = tag->fid;
+	struct demo *d = fd->userdata;
 	char text[64];
 
-	if (fd->node == &d->hello)
-		return read_text("Hello from mini9p!\n", offset, count, data, read);
-	if (fd->node == &d->led)
-		return read_text(d->led_on ? "on\n" : "off\n", offset, count, data, read);
+	if (fd->node == &d->hello) {
+		read_text(tag, "Hello from mini9p!\n", offset, count);
+		return;
+	}
+	if (fd->node == &d->led) {
+		read_text(tag, d->led_on ? "on\n" : "off\n", offset, count);
+		return;
+	}
 	if (fd->node == &d->counter)
 		snprintf(text, sizeof(text), "%lu\n", d->counter_value);
 	else if (fd->node == &d->clock) {
 		time_t now = time(NULL);
 		struct tm tm;
 		if (!gmtime_r(&now, &tm) ||
-		    !strftime(text, sizeof(text), "%Y-%m-%dT%H:%M:%SZ\n", &tm))
-			return "clock unavailable";
-	} else
-		return "unknown device";
+		    !strftime(text, sizeof(text), "%Y-%m-%dT%H:%M:%SZ\n", &tm)) {
+			m9p_rerror(tag, "clock unavailable");
+			return;
+		}
+	} else {
+		m9p_rerror(tag, "unknown device");
+		return;
+	}
 
-	return read_text(text, offset, count, data, read);
+	read_text(tag, text, offset, count);
 }
 
 static int command(const uint8_t *data, uint32_t count, const char *word) {
@@ -71,12 +82,14 @@ static int command(const uint8_t *data, uint32_t count, const char *word) {
 	return count == len && memcmp(data, word, len) == 0;
 }
 
-static const char *demo_write(struct m9p_fid *fd, uint64_t offset,
-                              uint8_t *data, uint32_t count, uint32_t *written) {
-	struct demo *d = device(fd);
-	*written = 0;
-	if (offset != 0)
-		return "invalid command offset";
+static void demo_write(struct m9p_tag *tag, uint64_t offset, uint8_t *data, uint32_t count) {
+	struct m9p_fid *fd = tag->fid;
+	struct demo *d = fd->userdata;
+
+	if (offset != 0) {
+		m9p_rerror(tag, "invalid command offset");
+		return;
+	}
 	if (fd->node == &d->led) {
 		if (command(data, count, "on"))
 			d->led_on = 1;
@@ -84,53 +97,65 @@ static const char *demo_write(struct m9p_fid *fd, uint64_t offset,
 			d->led_on = 0;
 		else if (command(data, count, "toggle"))
 			d->led_on = !d->led_on;
-		else
-			return "expected on, off or toggle";
+		else {
+			m9p_rerror(tag, "expected on, off or toggle");
+			return;
+		}
 		printf("LED: %s\n", d->led_on ? "on" : "off");
 	} else if (fd->node == &d->counter) {
 		if (command(data, count, "inc"))
 			d->counter_value++;
 		else if (command(data, count, "reset"))
 			d->counter_value = 0;
-		else
-			return "expected inc or reset";
+		else {
+			m9p_rerror(tag, "expected inc or reset");
+			return;
+		}
 		printf("Counter: %lu\n", d->counter_value);
-	} else
-		return "read-only device";
-	m9p_modified(&d->ctx, fd->node);
-	*written = count;
-	return NULL;
+	} else {
+		m9p_rerror(tag, "read-only device");
+		return;
+	}
+	m9p_modified(fd->node);
+	m9p_rwrite(tag, count);
 }
 
-static const struct m9p_node_api read_api = { .read = demo_read };
-static const struct m9p_node_api rw_api = { .read = demo_read, .write = demo_write };
+static const struct m9p_node_api read_api = {
+	.open = demo_open,
+	.read = demo_read
+};
+static const struct m9p_node_api rw_api = {
+	.open = demo_open,
+	.read = demo_read,
+	.write = demo_write
+};
 
 static uint32_t demo_time(void *userdata) {
 	(void) userdata;
 	return (uint32_t) time(NULL);
 }
 
-static int send_response(uint8_t *data, uint32_t count, void *userdata) {
+static void send_response(uint8_t *data, uint32_t count, void *userdata) {
 	struct demo *d = userdata;
 	uint32_t sent = 0;
+	if (d->failed)
+		return;
 	while (sent < count) {
 		ssize_t n = send(d->socket, data + sent, count - sent, 0);
 		if (n < 0 && errno == EINTR)
 			continue;
 		if (n <= 0) {
 			d->failed = 1;
-			return -1;
+			return;
 		}
 		sent += (uint32_t) n;
 	}
-	return 0;
+	return;
 }
 
 static int init_demo(struct demo *d) {
-	if (m9p_init(&d->ctx, send_response, NULL, d->response, sizeof(d->response)))
+	if (m9p_init(&d->ctx, send_response, demo_time, d, d->response, sizeof(d->response)))
 		return -1;
-	d->ctx.userdata = d;
-	d->ctx.time = demo_time;
 	return m9p_mkdir(&d->ctx, NULL, "root", 0555, &d->root) ||
 	       m9p_mkdir(&d->ctx, &d->root, "dev", 0555, &d->dev) ||
 	       m9p_mkfile(&d->ctx, &d->root, "hello", 0444, &read_api, &d->hello) ||
@@ -158,7 +183,7 @@ static void serve(struct demo *d) {
 		while (used >= 4) {
 			uint32_t size = frame_size(input);
 			uint32_t consumed;
-			if (size < 7 || size > d->ctx.max_size || size > sizeof(input)) {
+			if (size < 7 || size > d->ctx.msize || size > sizeof(input)) {
 				fprintf(stderr, "Invalid frame size: %u\n", size);
 				return;
 			}

@@ -6,10 +6,12 @@
  * @file mini9p.h
  * @brief Allocation-free 9P2000 server for virtual file systems.
  *
- * The library processes requests synchronously and emits responses through
- * an application-provided transport callback. It performs no transport I/O
- * itself. The application owns the server context, response buffer and all
- * file system nodes.
+ * The library dispatches 9P requests and emits responses through an
+ * application-provided transport callback. File operations may respond
+ * immediately or defer completion until a later call to a response function.
+ * No threads, dynamic allocation or transport I/O are provided by the library.
+ * The application owns the server context, response buffer and all file
+ * system nodes, and serializes access to each server context.
  */
 
 #include <stdint.h>
@@ -34,6 +36,11 @@
 #	define M9P_FID_MAX 16
 #endif
 
+/** Maximum number of simultaneously allocated tags per server context. */
+#ifndef M9P_TAG_MAX
+#	define M9P_TAG_MAX 32
+#endif
+
 /**
  * 9P QID type flags.
  *
@@ -52,14 +59,14 @@ enum m9p_qid_type {
  * 9P file open modes and flags.
  *
  * The two least significant bits specify the access mode.
- * M9P_OTrunc may be combined with any access mode, provided
+ * M9P_OTRUNC may be combined with any access mode, provided
  * that the file permits writing.
  *
- * M9P_OClosed represents an unopened fid and is an internal
+ * M9P_OCLOSED represents an unopened fid and is an internal
  * state value, not a valid protocol-level open mode.
  */
 enum m9p_open_mode {
-	M9P_OEAD = 0,      /**< Open for reading. */
+	M9P_OREAD = 0,     /**< Open for reading. */
 	M9P_OWRITE,        /**< Open for writing. */
 	M9P_ORDWR,         /**< Open for reading and writing. */
 	M9P_OEXEC,         /**< Open for execution. */
@@ -79,23 +86,23 @@ enum m9p_open_mode {
  *
  * @param message  Encoded 9P response, including the message header.
  * @param size     Number of bytes in message.
- * @param userdata Opaque pointer stored in m9p_ctx::userdata.
+ * @param userdata Opaque pointer supplied to m9p_init().
  *
- * @return Application-defined transport status.
+ * Invoked synchronously by the library when emitting a response, including
+ * when a deferred request is completed outside m9p_feed(). The message
+ * buffer is reused and must be consumed or copied before returning.
  *
- * The callback is invoked synchronously while processing a request. The
- * message buffer is owned by the application and reused by the server.
- * The callback must consume or copy the bytes before returning.
- *
- * The current m9p_feed() interface does not propagate transport errors to
- * its caller. Applications should track transport failures separately.
+ * The callback must accept the complete message and preserve response order.
+ * It has no return value and cannot report backpressure to the library.
+ * The application must handle transport buffering and failures itself.
+ * Do not reenter the same server context from this callback.
  */
-typedef int (*m9p_send_t)(uint8_t *message, uint32_t size, void *userdata);
+typedef void (*m9p_send_t)(uint8_t *message, uint32_t size, void *userdata);
 
 /**
  * Optional timestamp callback.
  *
- * @param userdata Opaque pointer stored in m9p_ctx::userdata.
+ * @param userdata Opaque pointer stored in m9p::userdata.
  * @return Seconds since the Unix epoch, represented as an unsigned 32-bit value.
  *
  * Used to obtain file access and modification timestamps. If no callback
@@ -109,11 +116,13 @@ typedef uint32_t (*m9p_time_t)(void *userdata);
  * Multiple fids may refer to the same node. Each fid maintains its own open
  * state and may carry application-specific data.
  *
- * Fids are stored in a compact, sorted array. Allocating or releasing another
- * fid may move entries in this array. Applications must not retain pointers
- * to fid entries between callbacks.
+ * Fids occupy fixed slots in the server context. Allocating another fid
+ * does not move existing entries. A pointer is valid only for the lifetime
+ * of that fid; a released slot may be reused. Applications must coordinate
+ * deferred operations with clunk and session teardown.
  */
 struct m9p_fid {
+	struct m9p *ctx;       /**< @private Owning context, or NULL for a free slot. */
 	struct m9p_node *node; /**< Node referenced by this fid. */
 	uint32_t fid;          /**< File identifier supplied by the client. */
 	uint8_t open;          /**< Current open mode or closed state. */
@@ -122,16 +131,64 @@ struct m9p_fid {
 };
 
 /**
+ * An outstanding 9P request.
+ *
+ * A tag occupies a fixed slot until the request is completed. A file
+ * operation may retain its tag pointer after returning from the callback.
+ * Complete the request exactly once with the appropriate m9p_r*() function.
+ * The pointer must not be used after completion, since its slot may be reused.
+ *
+ * A flush requests cancellation but does not itself complete the original
+ * operation. The application still completes that operation normally or
+ * with m9p_rerror().
+ */
+struct m9p_tag {
+	struct m9p *ctx;              /**< @private Owning context, or NULL for a free slot. */
+	struct m9p_fid *fid;          /**< Fid associated with the request, if any. */
+	struct m9p_tag *flush_target; /**< @private Request awaited by a Tflush. */
+
+	uint16_t tag;    /**< Request tag supplied by the client. */
+	uint8_t type;    /**< @private 9P request message type. */
+	uint8_t flushed; /**< @private Whether cancellation has been requested. */
+
+	void *userdata; /**< Application-specific data associated with this tag. */
+};
+
+/**
+ * Metadata used to encode a 9P stat record.
+ *
+ * The library initializes the structure from the node before invoking the
+ * optional m9p_node_api::stat callback. The callback may customize metadata
+ * for the current response. The structure is temporary and must not be
+ * retained. Strings must remain valid until the record has been encoded.
+ */
+struct m9p_stat {
+	struct m9p_node *node; /**< Node from which the QID is encoded. */
+	uint16_t type;         /**< Server-defined file type. */
+	uint16_t dev;          /**< Server-defined device identifier. */
+	uint32_t perm;         /**< File mode, including 9P mode flags. */
+	uint32_t atime;        /**< Last access time, in Unix epoch seconds. */
+	uint32_t mtime;        /**< Last modification time, in Unix epoch seconds. */
+	uint64_t length;       /**< File length in bytes. */
+	const char *name;      /**< File name. */
+	const char *uid;       /**< Owner name. */
+	const char *gid;       /**< Group name. */
+	const char *muid;      /**< Last modifier name. */
+};
+
+/**
  * 9P server context.
  *
- * Applications should initialize this structure with m9p_init() and configure
- * the optional timestamp callback and user data afterwards. Members marked
- * private are maintained by the library.
+ * Applications initialize this structure with m9p_init(), supplying the
+ * transport callback, optional timestamp callback and user data. Members
+ * marked private are maintained by the library.
  *
  * The context holds both the exported file system and the state of a single
  * client session. It requires no dynamic allocation.
  *
- * Calls operating on the same context must be serialized by the application.
+ * Calls operating on the same context, including deferred response functions,
+ * must be serialized by the application. In particular, interrupt handlers
+ * must not complete requests concurrently with m9p_feed().
  * Compile-time configuration values must be consistent across the library
  * and all translation units using this structure.
  */
@@ -145,10 +202,10 @@ struct m9p {
 	uint8_t *buf;      /**< @private Caller-owned response buffer. */
 	uint32_t buf_size; /**< @private Physical capacity of the response buffer. */
 
-	uint32_t max_size; /**< @private Maximum negotiated message size (msize). */
+	uint32_t msize; /**< @private Maximum negotiated message size (msize). */
 
-	struct m9p_fid fids[M9P_FID_MAX]; /**< @private Active fids, sorted by identifier. */
-	uint32_t fid_size;                /**< @private Number of active fid entries. */
+	struct m9p_tag tags[M9P_TAG_MAX]; /**< @private Active tags. */
+	struct m9p_fid fids[M9P_FID_MAX]; /**< @private Active fids. */
 };
 
 /** @} */
@@ -161,13 +218,15 @@ struct m9p {
 /**
  * Operations provided by a virtual file.
  *
- * Callbacks are invoked synchronously while processing client requests.
- * Each callback returns NULL on success or a null-terminated error string
- * on failure. Error strings are used in 9P Rerror responses and must remain
- * valid until the library has encoded the response.
+ * The library invokes callbacks during request dispatch. Open, clunk, read
+ * and write callbacks complete their request using a matching response
+ * function or m9p_rerror(), either immediately or at a later time.
+ * Returning from a callback without responding leaves the request pending.
+ * Each request must be completed exactly once.
  *
- * The open and clunk callbacks are optional. Missing read or write callbacks
- * indicate that the corresponding operation is not supported.
+ * Open and clunk are optional and have default library implementations.
+ * Missing read or write callbacks indicate unsupported operations. Flush
+ * and stat are optional; stat is synchronous.
  *
  * The application owns this structure and must keep it alive for as long
  * as any node references it. A single operation table may be shared by
@@ -177,70 +236,92 @@ struct m9p_node_api {
 	/**
 	 * Open a fid.
 	 *
-	 * @param fid   Fid being opened.
-	 * @param mode Requested 9P open mode, including any mode flags.
-	 * @return NULL on success, or an error string on failure.
+	 * @param tag  Outstanding open request; tag->fid identifies the file.
+	 * @param mode Requested 9P open mode, including flags.
 	 *
-	 * Applications may initialize per-fid state through fid->userdata.
+	 * Complete with m9p_ropen() or m9p_rerror(). Applications may initialize
+	 * per-fid state through tag->fid->userdata.
 	 */
-	const char *(*open)(struct m9p_fid *fid, uint8_t mode);
+	void (*open)(struct m9p_tag *tag, uint8_t mode);
 
 	/**
 	 * Release application-specific state associated with a fid.
 	 *
-	 * @param fid Fid being clunked.
-	 * @return NULL on success, or an error string on failure.
+	 * @param tag Outstanding clunk request.
 	 *
 	 * A clunk releases a client reference, not the underlying node. It may
-	 * also occur for a fid that has never been opened. Any application-owned
-	 * per-fid resources should be released here.
+	 * also occur for an unopened fid. Coordinate any outstanding operations
+	 * and release application-owned per-fid resources before completing
+	 * the request with m9p_rclunk() or reporting an error with m9p_rerror().
 	 */
-	const char *(*clunk)(struct m9p_fid *fid);
+	void (*clunk)(struct m9p_tag *tag);
 
 	/**
 	 * Read data from a virtual file.
 	 *
-	 * @param fid     Fid identifying the file.
+	 * @param tag    Outstanding read request.
 	 * @param offset Byte offset requested by the client.
-	 * @param count  Maximum number of bytes that may be returned.
-	 * @param data   Destination buffer with room for count bytes.
-	 * @param read   Number of bytes actually produced.
-	 * @return NULL on success, or an error string on failure.
+	 * @param count  Maximum number of bytes requested by the client.
 	 *
-	 * The callback must not write more than @p count bytes and must set
-	 * @p read on success. A zero-byte result indicates end of file for
-	 * ordinary file reads. The offset is interpreted by the application.
-	 *
-	 * The destination buffer is only valid for the duration of this call.
+	 * Complete with m9p_rread() or m9p_rerror(). The response must not exceed
+	 * count or the negotiated message size minus the 11-byte Rread header.
+	 * A zero-byte response indicates EOF, not a temporarily empty stream.
+	 * A streaming backend may defer completion until data becomes available.
+	 * The application determines how offsets are interpreted.
 	 */
-	const char *(*read)(struct m9p_fid *fid, uint64_t offset, uint32_t count, uint8_t *data, uint32_t *read);
+	void (*read)(struct m9p_tag *tag, uint64_t offset, uint32_t count);
 
 	/**
 	 * Write data to a virtual file.
 	 *
-	 * @param fid      Fid identifying the file.
-	 * @param offset  Byte offset requested by the client.
-	 * @param data    Bytes supplied by the client.
-	 * @param count   Number of bytes available in data.
-	 * @param written Number of bytes actually accepted.
-	 * @return NULL on success, or an error string on failure.
+	 * @param tag    Outstanding write request.
+	 * @param offset Byte offset requested by the client.
+	 * @param data   Borrowed input bytes, not necessarily null-terminated.
+	 * @param count  Number of bytes available in data.
 	 *
-	 * The callback may accept fewer than @p count bytes and must set
-	 * @p written on success. The input is not necessarily a null-terminated
-	 * string. The application determines how offsets and data are interpreted.
-	 *
-	 * The input buffer is borrowed and must not be retained after the call.
-	 * Use m9p_set_modify() when the operation changes the file's contents
-	 * or observable state.
+	 * Complete with m9p_rwrite() or m9p_rerror(). A successful response may
+	 * acknowledge fewer than count bytes. Copy any input needed after this
+	 * callback returns into application-owned storage before returning.
+	 * Use m9p_modified() when the file's observable state changes.
 	 */
-	const char *(*write)(struct m9p_fid *fid, uint64_t offset, uint8_t *data, uint32_t count, uint32_t *written);
+	void (*write)(struct m9p_tag *tag, uint64_t offset, uint8_t *data, uint32_t count);
+
+	/**
+	 * Request cancellation of an outstanding file operation.
+	 *
+	 * @param tag Original request being flushed, not the Tflush request.
+	 *
+	 * The backend may stop the operation, return a partial result, or let
+	 * it finish if cancellation is not possible. It must still complete the
+	 * original request exactly once, using its normal response function or
+	 * m9p_rerror() (for example, with "interrupted"). Completion may occur
+	 * inside this callback or later, once hardware and buffers are safe.
+	 *
+	 * The library defers Rflush until the original request is completed
+	 * and emits its response before the corresponding Rflush. The backend
+	 * must not call m9p_rflush() on the original request. If no flush callback
+	 * is installed, the original operation is allowed to complete normally.
+	 */
+	void (*flush)(struct m9p_tag *tag);
+
+	/**
+	 * Customize metadata for a stat response or directory entry.
+	 *
+	 * @param stat Temporary metadata initialized from the node.
+	 *
+	 * This callback is synchronous and may override metadata fields before
+	 * encoding. It does not own the structure and must not retain its pointer
+	 * or call a response function. Any replacement strings must remain valid
+	 * until encoding completes.
+	 */
+	void (*stat)(struct m9p_stat *stat);
 };
 
 /**
  * A node in the virtual file system.
  *
  * Nodes form an intrusive tree with alphabetically ordered sibling lists.
- * Applications register nodes using m9p_mkdir() or m9p_create(). The library
+ * Applications register nodes using m9p_mkdir() or m9p_mkfile(). The library
  * does not allocate or copy node objects; each object must remain at a stable
  * address for as long as it is registered or referenced by a fid.
  *
@@ -278,23 +359,21 @@ struct m9p_node {
  *
  * @param ctx      Server context to initialize.
  * @param send     Callback used to emit encoded responses.
- * @param time     Callback used to fetch current time.
+ * @param time     Optional timestamp callback, or NULL.
+ * @param userdata Opaque pointer passed to send and time callbacks.
  * @param buf      Caller-owned response buffer.
  * @param buf_size Capacity of the response buffer in bytes.
  * @return Zero on success, or a negative errno value on failure.
  *
  * The context and response buffer must remain alive for as long as the
  * server is used. Initialization clears the context, including its file
- * system and fid table, and performs no transport I/O.
- *
- * The timestamp callback and application user data may be assigned through
- * ctx->time and ctx->userdata after initialization.
+ * system, fid and tag tables, and performs no transport I/O.
  *
  * Initialization is not a resource cleanup operation. Applications must
- * release any resources associated with a previous session before reusing
- * its context.
+ * finish or safely cancel all outstanding operations and release resources
+ * associated with a previous session before reusing its context.
  */
-int m9p_init(struct m9p *ctx, m9p_send_t send, m9p_time_t time, unsigned char *buf, uint32_t buf_size);
+int m9p_init(struct m9p *ctx, m9p_send_t send, m9p_time_t time, void *userdata, unsigned char *buf, uint32_t buf_size);
 
 /**
  * Process one 9P request from received transport data.
@@ -310,10 +389,12 @@ int m9p_init(struct m9p *ctx, m9p_send_t send, m9p_time_t time, unsigned char *b
  * If the input contains multiple messages, the application must advance
  * by the returned byte count and feed the remaining data separately.
  *
- * File operations and response callbacks are invoked synchronously.
- * Protocol-level errors are reported through Rerror responses rather than
- * through the return value. The input buffer must not overlap the response
- * buffer configured by m9p_init().
+ * File operations are dispatched synchronously, but may defer their
+ * responses. A consumed request does not imply a response was emitted.
+ * Completing a request may emit multiple responses (for example, Rread
+ * followed by Rflush). Protocol errors are reported through Rerror rather
+ * than the return value. The input buffer must not overlap the response
+ * buffer configured by m9p_init() and may be reused after dispatch.
  *
  * The transport must reject invalid frame lengths and enforce its receive
  * buffer capacity. This interface has no separate fatal framing-error result.
@@ -370,9 +451,21 @@ int m9p_mkdir(struct m9p *ctx, struct m9p_node *dir, const char *name, uint32_t 
 int m9p_mkfile(struct m9p *ctx, struct m9p_node *dir, const char *name, uint32_t perm, const struct m9p_node_api *api, struct m9p_node *dest);
 
 /**
+ * Detach a node from the virtual file system tree.
+ *
+ * @param node Registered node to detach.
+ * @return Zero on success, or a negative errno value on failure.
+ *
+ * This is a local namespace operation, not a client Tremove request.
+ * It does not free the node, recursively remove children, or close fids.
+ * The application must keep detached nodes and their operation tables alive
+ * until no outstanding references remain.
+ */
+int m9p_unlink(struct m9p_node *node);
+
+/**
  * Mark a virtual file or directory as modified.
  *
- * @param ctx  Server context owning the node.
  * @param node Node whose observable state has changed.
  *
  * Updates the modification timestamp using the configured time callback.
@@ -383,6 +476,89 @@ int m9p_mkfile(struct m9p *ctx, struct m9p_node *dir, const char *name, uint32_t
  * This function does not modify the application-owned file contents or
  * device state itself.
  */
-void m9p_modified(struct m9p *ctx, struct m9p_node *node);
+void m9p_modified(struct m9p_node *node);
+
+/** @} */
+
+/**
+ * @defgroup m9p_response_group Request Responses
+ * @brief Complete outstanding 9P requests.
+ * @{
+ *
+ * Response functions may be called directly from a file operation callback
+ * or later to complete a deferred request. Calls on the same context must
+ * be serialized. A tag must refer to a live request of the appropriate type.
+ * After completion, the tag pointer is no longer valid for application use.
+ *
+ * Cancellation does not change the completion API: respond to the original
+ * operation normally or with m9p_rerror(). The library emits any waiting
+ * Rflush responses after the original response.
+ */
+
+/**
+ * Complete a clunk request successfully and release its fid.
+ *
+ * @param tag Outstanding Tclunk request.
+ *
+ * Application-owned resources must have been released and outstanding
+ * operations coordinated before calling this function.
+ */
+void m9p_rclunk(struct m9p_tag *tag);
+
+/**
+ * Complete a flush request by emitting Rflush.
+ *
+ * @param tag Outstanding Tflush request, not the original request.
+ *
+ * Normally called internally by the library. The original request must
+ * have completed or no longer be able to emit a response before Rflush is
+ * sent. File operation flush callbacks complete the original request instead.
+ */
+void m9p_rflush(struct m9p_tag *tag);
+
+/**
+ * Complete a request with an error response.
+ *
+ * @param tag     Outstanding request.
+ * @param message Null-terminated error string, valid for this call.
+ *
+ * May also complete a cancelled operation, for example with "interrupted".
+ */
+void m9p_rerror(struct m9p_tag *tag, const char *message);
+
+/**
+ * Complete an open request successfully.
+ *
+ * @param tag    Outstanding Topen request.
+ * @param iounit Maximum preferred I/O unit in bytes, or zero if unspecified.
+ *
+ * The QID is obtained from the associated fid's node.
+ */
+void m9p_ropen(struct m9p_tag *tag, uint32_t iounit);
+
+/**
+ * Complete a read request successfully.
+ *
+ * @param tag   Outstanding Tread request.
+ * @param data  Bytes to return, valid until this function returns.
+ * @param count Number of bytes returned.
+ *
+ * The count must not exceed the requested count or the negotiated message
+ * size minus the 11-byte Rread header. A partial result is permitted,
+ * including when cancellation has been requested. A zero count indicates EOF
+ * for ordinary reads.
+ */
+void m9p_rread(struct m9p_tag *tag, const uint8_t *data, uint32_t count);
+
+/**
+ * Complete a write request successfully.
+ *
+ * @param tag   Outstanding Twrite request.
+ * @param count Number of input bytes accepted.
+ *
+ * The count must not exceed the original write count. A partial result is
+ * permitted, including when cancellation has been requested.
+ */
+void m9p_rwrite(struct m9p_tag *tag, uint32_t count);
 
 /** @} */

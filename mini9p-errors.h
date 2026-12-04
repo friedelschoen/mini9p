@@ -13,6 +13,7 @@
 #define ERR_NOAUTH   "authentication not required"
 #define ERR_NOENT    "file does not exist"
 #define ERR_NOFIDS   "too many active fids"
+#define ERR_NOTAGS   "too many active tags"
 #define ERR_NOMEM    "out of memory"
 #define ERR_NOSUP    "operation not supported"
 #define ERR_NOTDIR   "not a directory"
@@ -24,3 +25,4 @@
 #define ERR_BADBUF   "buffer error in request"
 #define ERR_BADRBUF  "buffer error in response"
 #define ERR_DATALEFT "not all data is read in request"
+#define ERR_TAGUSED  "tag already in use"

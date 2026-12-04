@@ -14,6 +14,7 @@ static struct m9p_node root, dev, hello, ctl;
 static uint8_t tx[CAP], req[CAP], resp[CAP], content[64];
 static uint32_t pos, received, calls, content_len;
 static uint16_t tag;
+static unsigned userdata_cookie;
 
 /* Independent wire codec, deliberately not using mini9p-encode.h. */
 static uint64_t get(const uint8_t *p, unsigned n) {
@@ -43,16 +44,15 @@ static void begin(uint8_t type) {
 static void frame(void) {
 	for (unsigned i = 0; i < 4; i++) req[i] = (uint8_t) (pos >> (8 * i));
 }
-static int capture(uint8_t *p, uint32_t n, void *aux) {
-	(void) aux;
+static void capture(uint8_t *p, uint32_t n, void *aux) {
+	ck_assert_ptr_eq(aux, &userdata_cookie);
 	calls++;
 	if (n > CAP) {
 		received = 0;
-		return -1;
+		return;
 	}
 	memcpy(resp, p, n);
 	received = n;
-	return 0;
 }
 static int send(void) {
 	frame();
@@ -74,25 +74,30 @@ static int reply(unsigned type) {
 static int error(const char *s) {
 	return reply(107) && received == 9 + strlen(s) && get(resp + 7, 2) == strlen(s) && !memcmp(resp + 9, s, strlen(s));
 }
-static const char *read_file(struct m9p_fid *fd, uint64_t off, uint32_t count, uint8_t *out, uint32_t *n) {
-	(void) fd;
-	*n = 0;
-	if (off >= content_len) return NULL;
+static void read_file(struct m9p_tag *request, uint64_t off, uint32_t count) {
+	if (off >= content_len) {
+		m9p_rread(request, content, 0);
+		return;
+	}
 	uint32_t left = content_len - (uint32_t) off;
-	*n = count < left ? count : left;
-	memcpy(out, content + (size_t) off, *n);
-	return NULL;
+	uint32_t n = count < left ? count : left;
+	m9p_rread(request, content + (size_t) off, n);
 }
-static const char *write_file(struct m9p_fid *fd, uint64_t off, uint8_t *in, uint32_t count, uint32_t *n) {
-	(void) fd;
-	*n = 0;
-	if (off > content_len || off > sizeof(content)) return "invalid offset";
+static void write_file(struct m9p_tag *request, uint64_t off, uint8_t *in, uint32_t count) {
+	if (off > content_len || off > sizeof(content)) {
+		m9p_rerror(request, "invalid offset");
+		return;
+	}
 	uint32_t left = (uint32_t) sizeof(content) - (uint32_t) off;
-	*n = count < left ? count : left;
-	memcpy(content + (size_t) off, in, *n);
-	if (off + *n > content_len) content_len = (uint32_t) off + *n;
-	m9p_modified(&ctx, fd->node);
-	return NULL;
+	uint32_t n = count < left ? count : left;
+	memcpy(content + (size_t) off, in, n);
+	if (off + n > content_len) content_len = (uint32_t) off + n;
+	m9p_modified(request->fid->node);
+	m9p_rwrite(request, n);
+}
+static uint32_t clock_cb(void *aux) {
+	ck_assert_ptr_eq(aux, &userdata_cookie);
+	return 123456;
 }
 static const struct m9p_node_api ro = { .read = read_file };
 static const struct m9p_node_api rw = { .read = read_file, .write = write_file };
@@ -103,7 +108,7 @@ static void setup(void) {
 	memset(content, 0, sizeof(content));
 	memcpy(content, "hello world\n", 12);
 	content_len = 12;
-	ck_assert(m9p_init(&ctx, capture, NULL, tx, sizeof(tx)) == 0);
+	ck_assert(m9p_init(&ctx, capture, clock_cb, &userdata_cookie, tx, sizeof(tx)) == 0);
 	ck_assert(m9p_mkdir(&ctx, NULL, "root", 0555, &root) == 0);
 	ck_assert(m9p_mkdir(&ctx, &root, "dev", 0555, &dev) == 0);
 	ck_assert(m9p_mkfile(&ctx, &dev, "hello", 0444, &ro, &hello) == 0);
@@ -164,7 +169,6 @@ END_TEST
 
 START_TEST(test_attach_duplicate) {
 	ck_assert(attach(20));
-	ck_assert_uint_eq(ctx.fid_size, 1);
 	begin(104);
 	put(20, 4);
 	put(UINT32_MAX, 4);
@@ -176,9 +180,12 @@ END_TEST
 
 START_TEST(test_walk_clone) {
 	file_f(5, "hello");
-	ck_assert(ctx.fids[0].fid == 5 && ctx.fids[0].node == &hello && ctx.fids[1].fid == 20 && ctx.fids[1].node == &root);
 	walk(5, 6, 0, NULL, NULL);
 	ck_assert(reply(111) && received == 9 && get(resp + 7, 2) == 0);
+	ck_assert(open_f(6, 0));
+	read_f(6, 0, 5);
+	ck_assert(reply(117) && get(resp + 7, 4) == 5);
+	ck_assert_mem_eq(resp + 11, "hello", 5);
 }
 END_TEST
 
@@ -186,13 +193,13 @@ START_TEST(test_partial_walk) {
 	ck_assert(attach(20));
 	walk(20, 20, 2, "dev", "missing");
 	ck_assert(reply(111) && get(resp + 7, 2) == 1);
-	ck_assert(ctx.fid_size == 1 && ctx.fids[0].node == &root);
 	walk(20, 5, 2, "dev", "missing");
 	ck_assert(reply(111) && get(resp + 7, 2) == 1);
-	ck_assert_uint_eq(ctx.fid_size, 1);
 	walk(20, 5, 1, "missing", NULL);
 	ck_assert(error("file does not exist"));
-	ck_assert_uint_eq(ctx.fid_size, 1);
+	/* Both failed walks must leave newfid available and fid 20 at root. */
+	walk(20, 5, 2, "dev", "hello");
+	ck_assert(reply(111) && get(resp + 7, 2) == 2);
 }
 END_TEST
 
@@ -241,7 +248,7 @@ END_TEST
 START_TEST(test_clunk) {
 	file_f(5, "hello");
 	clunk(5);
-	ck_assert(reply(121) && received == 7 && ctx.fid_size == 1 && ctx.fids[0].fid == 20);
+	ck_assert(reply(121) && received == 7);
 	read_f(5, 0, 1);
 	ck_assert(reply(107));
 }
@@ -278,6 +285,8 @@ START_TEST(test_stat_layout) {
 	ck_assert(reply(125) && received >= 9);
 	ck_assert_uint_eq(get(resp + 7, 2), received - 9);
 	stat_ok(resp + 9, received - 9, "root", 1);
+	ck_assert_uint_eq(get(resp + 9 + 25, 4), 123456);
+	ck_assert_uint_eq(get(resp + 9 + 29, 4), 123456);
 }
 END_TEST
 
@@ -306,8 +315,7 @@ START_TEST(test_incomplete_frames) {
 	frame();
 	for (uint32_t n = 0; n < pos; n++) {
 		calls = 0;
-		ck_assert_msg(m9p_feed(&ctx, req, n) == 0 && calls == 0 &&
-		                  ctx.fid_size == 0,
+		ck_assert_msg(m9p_feed(&ctx, req, n) == 0 && calls == 0,
 		              "unexpected response for prefix length %u", (unsigned) n);
 	}
 
@@ -319,7 +327,7 @@ START_TEST(test_malformed_walk) {
 	ck_assert(attach(20));
 	walk(20, 5, 1, "dev", NULL);
 	pos--;
-	ck_assert(reply(107) && ctx.fid_size == 1);
+	ck_assert(reply(107));
 }
 END_TEST
 
