@@ -156,12 +156,12 @@ static void send_response(uint8_t *data, uint32_t count, void *userdata) {
 static int init_demo(struct demo *d) {
 	if (m9p_init(&d->ctx, send_response, demo_time, d, d->response, sizeof(d->response)))
 		return -1;
-	return m9p_mkdir(&d->ctx, NULL, "root", 0555, &d->root) ||
-	       m9p_mkdir(&d->ctx, &d->root, "dev", 0555, &d->dev) ||
-	       m9p_mkfile(&d->ctx, &d->root, "hello", 0444, &read_api, &d->hello) ||
-	       m9p_mkfile(&d->ctx, &d->dev, "led", 0666, &rw_api, &d->led) ||
-	       m9p_mkfile(&d->ctx, &d->dev, "counter", 0666, &rw_api, &d->counter) ||
-	       m9p_mkfile(&d->ctx, &d->dev, "clock", 0444, &read_api, &d->clock);
+	return m9p_mkrootdir(&d->ctx, 0555, &d->root) ||
+	       m9p_mkdir(&d->root, "dev", 0555, &d->dev) ||
+	       m9p_mkfile(&d->root, "hello", 0444, &read_api, &d->hello) ||
+	       m9p_mkfile(&d->dev, "led", 0666, &rw_api, &d->led) ||
+	       m9p_mkfile(&d->dev, "counter", 0666, &rw_api, &d->counter) ||
+	       m9p_mkfile(&d->dev, "clock", 0444, &read_api, &d->clock);
 }
 
 static uint32_t frame_size(const uint8_t *p) {

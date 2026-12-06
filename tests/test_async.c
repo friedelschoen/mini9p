@@ -130,8 +130,8 @@ static void setup(void) {
 	memset(reads, 0, sizeof(reads));
 	memset(tx, 0, sizeof(tx));
 	ck_assert_int_eq(m9p_init(&ctx, capture, NULL, &cookie, tx, sizeof(tx)), 0);
-	ck_assert_int_eq(m9p_mkdir(&ctx, NULL, "root", 0555, &root), 0);
-	ck_assert_int_eq(m9p_mkfile(&ctx, &root, "stream", 0666, &api, &stream), 0);
+	ck_assert_int_eq(m9p_mkrootdir(&ctx, 0555, &root), 0);
+	ck_assert_int_eq(m9p_mkfile(&root, "stream", 0666, &api, &stream), 0);
 	begin(100, UINT16_MAX);
 	put(CAP, 4);
 	str("9P2000");

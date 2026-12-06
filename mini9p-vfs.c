@@ -76,22 +76,26 @@ static int insert_sibling(struct m9p_node **head, struct m9p_node *node) {
 	return 0;
 }
 
-static int init_node(struct m9p *ctx, struct m9p_node *dir, const char *name, uint32_t perm, unsigned char qid_type, const struct m9p_node_api *api, struct m9p_node *dest) {
+static int make_node(struct m9p *ctx, struct m9p_node *dir, const char *name, uint32_t perm, unsigned char qid_type, const struct m9p_node_api *api, struct m9p_node *dest) {
 	int ret;
 
-	if (!ctx || !name || !api || !dest)
+	if (!api || !dest)
 		return -EINVAL;
-	if (dir && dir->ctx != ctx)
-		return -EINVAL;
-	if (dir && !(dir->type & M9P_QDIR))
-		return -ENOTDIR;
-	if (!dir && ctx->root)
-		return -ENOTDIR;
-
-	if (!*name || strchr(name, '/') ||
-	    strcmp(name, ".") == 0 ||
-	    strcmp(name, "..") == 0)
-		return -EINVAL;
+	if (dir) {
+		if (!name)
+			return -EINVAL;
+		if (!(dir->type & M9P_QDIR))
+			return -ENOTDIR;
+		if (!*name || strchr(name, '/') ||
+		    strcmp(name, ".") == 0 ||
+		    strcmp(name, "..") == 0)
+			return -EINVAL;
+		ctx = dir->ctx;
+	} else {
+		if (ctx->root)
+			return -EEXIST;
+		name = "/";
+	}
 
 	if (strlen(name) >= sizeof(dest->name))
 		return -ENAMETOOLONG;
@@ -119,12 +123,20 @@ static int init_node(struct m9p *ctx, struct m9p_node *dir, const char *name, ui
 	return ret;
 }
 
-int m9p_mkdir(struct m9p *ctx, struct m9p_node *dir, const char *name, uint32_t perm, struct m9p_node *dest) {
-	return init_node(ctx, dir, name, perm, M9P_QDIR, &dir_api, dest);
+int m9p_mkdir(struct m9p_node *dir, const char *name, uint32_t perm, struct m9p_node *dest) {
+	return make_node(NULL, dir, name, perm, M9P_QDIR, &dir_api, dest);
 }
 
-int m9p_mkfile(struct m9p *ctx, struct m9p_node *dir, const char *name, uint32_t perm, const struct m9p_node_api *api, struct m9p_node *dest) {
-	return init_node(ctx, dir, name, perm, M9P_QFILE, api, dest);
+int m9p_mkfile(struct m9p_node *dir, const char *name, uint32_t perm, const struct m9p_node_api *api, struct m9p_node *dest) {
+	return make_node(NULL, dir, name, perm, M9P_QFILE, api, dest);
+}
+
+int m9p_mkrootdir(struct m9p *ctx, uint32_t perm, struct m9p_node *dest) {
+	return make_node(ctx, NULL, NULL, perm, M9P_QDIR, &dir_api, dest);
+}
+
+int m9p_mkrootfile(struct m9p *ctx, uint32_t perm, const struct m9p_node_api *api, struct m9p_node *dest) {
+	return make_node(ctx, NULL, NULL, perm, M9P_QFILE, api, dest);
 }
 
 int m9p_unlink(struct m9p_node *node) {
