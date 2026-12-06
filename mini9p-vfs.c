@@ -105,7 +105,7 @@ static int init_node(struct m9p *ctx, struct m9p_node *dir, const char *name, ui
 	dest->atime = dest->mtime = m9p_now(ctx);
 	dest->api = api;
 
-	strcpy(dest->name, name);
+	strlcpy(dest->name, name, sizeof(dest->name));
 
 	dest->path = ctx->path_head;
 
