@@ -1,13 +1,17 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(mini9p LANGUAGES C)
-
-include(CTest)
-
+if(CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR)
+    include(CTest)
+    set(MINI9P_STANDALONE ON)
+else()
+    set(MINI9P_STANDALONE OFF)
+endif()
+option(MINI9P_BUILD_TESTS "Build mini9p tests" ${MINI9P_STANDALONE})
 option(MINI9P_WERROR "Treat mini9p warnings as errors" ON)
-option(MINI9P_TEST_ON_BUILD "Run tests as part of the default build" ON)
-option(MINI9P_BUILD_EXAMPLES "Build mini9p examples" ON)
-option(MINI9P_BUILD_DOCS "Build mini9p docs" ON)
+option(MINI9P_TEST_ON_BUILD "Run tests as part of the default build" ${MINI9P_STANDALONE})
+option(MINI9P_BUILD_EXAMPLES "Build mini9p examples" ${MINI9P_STANDALONE})
+option(MINI9P_BUILD_DOCS "Build mini9p docs" ${MINI9P_STANDALONE})
 
 add_library(mini9p
     mini9p.c 
@@ -35,7 +39,7 @@ endif()
 
 add_library(mini9p::mini9p ALIAS mini9p)
 
-if(BUILD_TESTING)
+if(MINI9P_BUILD_TESTS AND BUILD_TESTING)
     add_subdirectory(tests)
 
     if(MINI9P_TEST_ON_BUILD)
