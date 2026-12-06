@@ -2,8 +2,8 @@
 #include "mini9p-internal.h"
 
 #include <errno.h>
-#include <memory.h>
 #include <mini9p.h>
+#include <string.h>
 
 int m9p_init(struct m9p *ctx, m9p_send_t send, m9p_time_t time, void *userdata, unsigned char *buf, uint32_t buf_size) {
 	if (!ctx || !buf)
