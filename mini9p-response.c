@@ -199,13 +199,15 @@ void m9p_rread(struct m9p_tag *tag, const uint8_t *data, uint32_t count) {
 	struct m9p_buffer b = response_init(M9P_RRead, tag);
 
 	write32(&b, count);
-	uint8_t *p = take(&b, count);
-	if (!p) {
-		m9p_rerror(tag, ERR_BADRBUF);
-	} else {
+	if (count > 0) {
+		uint8_t *p = take(&b, count);
+		if (!p) {
+			m9p_rerror(tag, ERR_BADRBUF);
+			return;
+		}
 		memcpy(p, data, count);
-		response_finish(tag, &b);
 	}
+	response_finish(tag, &b);
 }
 
 void m9p_rwrite(struct m9p_tag *tag, uint32_t count) {
