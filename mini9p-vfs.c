@@ -139,15 +139,15 @@ int m9p_mkrootfile(struct m9p *ctx, uint32_t perm, const struct m9p_node_api *ap
 	return make_node(ctx, NULL, NULL, perm, M9P_QFILE, api, dest);
 }
 
-int m9p_unlink(struct m9p_node *node) {
+int m9p_unlink(struct m9p_node *node, int force) {
 	struct m9p_node **p;
 
 	if (!node || !node->ctx)
 		return -EINVAL;
 
-	if (node->refcnt)
+	if (!force && node->refcnt)
 		return -EBUSY;
-	if (node->child)
+	if (!force && node->child)
 		return -ENOTEMPTY;
 
 	p = node->parent

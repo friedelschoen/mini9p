@@ -496,7 +496,7 @@ int m9p_mkrootfile(struct m9p *ctx, uint32_t perm, const struct m9p_node_api *ap
  * The application must keep detached nodes and their operation tables alive
  * until no outstanding references remain.
  */
-int m9p_unlink(struct m9p_node *node);
+int m9p_unlink(struct m9p_node *node, int force);
 
 /**
  * Mark a virtual file or directory as modified.
