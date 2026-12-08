@@ -66,12 +66,13 @@ enum m9p_qid_type {
  * state value, not a valid protocol-level open mode.
  */
 enum m9p_open_mode {
-	M9P_OREAD = 0,     /**< Open for reading. */
-	M9P_OWRITE,        /**< Open for writing. */
-	M9P_ORDWR,         /**< Open for reading and writing. */
-	M9P_OEXEC,         /**< Open for execution. */
-	M9P_OTRUNC = 0x10, /**< Truncate the file upon opening. */
-	M9P_OCLOSED = 0xff /**< Fid has not been opened. */
+	M9P_OREAD = 0,       /**< Open for reading. */
+	M9P_OWRITE,          /**< Open for writing. */
+	M9P_ORDWR,           /**< Open for reading and writing. */
+	M9P_OEXEC,           /**< Open for execution. */
+	M9P_OTRUNC = 0x10,   /**< Truncate the file upon opening. */
+	M9P_OCLUNKED = 0xfe, /**< Fid was opened and is clunked. */
+	M9P_OCLOSED = 0xff   /**< Fid has not been opened. */
 };
 
 /** @} */
@@ -126,6 +127,7 @@ struct m9p_fid {
 	struct m9p_node *node; /**< Node referenced by this fid. */
 	uint32_t fid;          /**< File identifier supplied by the client. */
 	uint8_t open;          /**< Current open mode or closed state. */
+	uint8_t refcnt;        /**< Reference count. */
 
 	void *userdata; /**< Application-specific data associated with this fid. */
 };
@@ -338,13 +340,15 @@ struct m9p_node {
 	char name[M9P_NAME_MAX]; /**< Null-terminated node name. */
 	uint32_t perm;           /**< File permission bits. */
 	uint8_t type;            /**< QID type flags (see m9p_qid_type). */
-	uint32_t version;        /**< @private Current QID version. */
-	uint64_t path;           /**< @private QID path identifying this node. */
-
-	uint8_t version_incr;  /**< @private Whether the next modification must increment the QID version. */
-	uint32_t atime, mtime; /**< Access and modification times, in Unix epoch seconds. */
+	uint8_t version_incr;    /**< @private Whether the next modification must increment the QID version. */
+	uint32_t version;        /**< Current QID version. */
+	uint32_t atime, mtime;   /**< Access and modification times, in Unix epoch seconds. */
+	uint64_t path;           /**< QID path identifying this node. */
+	uint8_t refcnt;          /**< Reference counter. */
 
 	const struct m9p_node_api *api; /**< @private Operation table associated with this node. */
+
+	void *userdata;
 };
 
 /** @} */

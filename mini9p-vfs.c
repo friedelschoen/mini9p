@@ -32,7 +32,7 @@ void dir_read(struct m9p_tag *tag, uint64_t offset, uint32_t count) {
 			offset -= statsz;
 			continue;
 		}
-		if (statsz > count - b.offset)
+		if (statsz > b.size - b.offset)
 			break;
 
 		write_stat(&b, &stat);
@@ -144,6 +144,11 @@ int m9p_unlink(struct m9p_node *node) {
 
 	if (!node || !node->ctx)
 		return -EINVAL;
+
+	if (node->refcnt)
+		return -EBUSY;
+	if (node->child)
+		return -ENOTEMPTY;
 
 	p = node->parent
 	      ? &node->parent->child

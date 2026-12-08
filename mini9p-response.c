@@ -119,13 +119,14 @@ static void response_finish(struct m9p_tag *tag, struct m9p_buffer *b) {
 
 	if (b->error) {
 		m9p_rerror(tag, ERR_BADRBUF);
+		return;
 	}
 
 	write_size_header(b, 4);
 	m9p_write(ctx, b);
 	if (tag->flushed) {
 		for (uint32_t i = 0; i < M9P_TAG_MAX; i++) {
-			if (ctx->tags[i].flush_target == tag)
+			if (ctx->tags[i].ctx && ctx->tags[i].flush_target == tag)
 				m9p_rflush(&ctx->tags[i]);
 		}
 	}
@@ -144,7 +145,6 @@ static void m9p_rshort(uint8_t type, struct m9p_tag *tag) {
 }
 
 void m9p_rclunk(struct m9p_tag *tag) {
-	m9p_free_fid(tag->fid);
 	m9p_rshort(M9P_RClunk, tag);
 }
 
@@ -164,10 +164,15 @@ void m9p_rversion(struct m9p_tag *tag, uint32_t msize, const char *version) {
 	response_finish(tag, &b);
 }
 
-void m9p_rattach(struct m9p_tag *tag, struct m9p_node *node) {
+void m9p_rattach(struct m9p_tag *tag) {
 	struct m9p_buffer b = response_init(M9P_RAttach, tag);
 
-	write_qid(&b, node);
+	if (!tag->fid || !tag->fid->node) {
+		m9p_rerror(tag, ERR_BADFID);
+		return;
+	}
+
+	write_qid(&b, tag->fid->node);
 	response_finish(tag, &b);
 }
 

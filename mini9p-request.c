@@ -24,7 +24,6 @@ static char *read_str(struct m9p_buffer *b, uint16_t *size) {
 	return (char *) take(b, *size);
 }
 
-
 static int check_open_perm(struct m9p_node *node, uint8_t mode) {
 	uint32_t perm;
 	switch (mode & 0x3) {
@@ -45,6 +44,30 @@ static int check_open_perm(struct m9p_node *node, uint8_t mode) {
 		perm |= 02;
 
 	return (node->perm & perm) == perm;
+}
+
+/* Validate the complete request before committing any changes. */
+static int request_valid(struct m9p_tag *tag, struct m9p_buffer *b) {
+	if (b->error) {
+		m9p_rerror(tag, ERR_BADBUF);
+		return 0;
+	}
+	if (b->offset != b->size) {
+		m9p_rerror(tag, ERR_DATALEFT);
+		return 0;
+	}
+	return 1;
+}
+
+static int bind_fid(struct m9p_tag *tag, uint32_t num) {
+	struct m9p_fid *fid = m9p_get_fid(tag->ctx, num, 0);
+
+	if (!fid || !fid->node) {
+		m9p_rerror(tag, ERR_BADFID);
+		return 0;
+	}
+	m9p_set_tag_fid(tag, fid);
+	return 1;
 }
 
 uint32_t m9p_feed(struct m9p *ctx, uint8_t *buf, uint32_t buf_size) {
@@ -88,14 +111,8 @@ uint32_t m9p_feed(struct m9p *ctx, uint8_t *buf, uint32_t buf_size) {
 
 			msize = read32(&b);
 			version = read_str(&b, &versionlen);
-			if (b.error) {
-				m9p_rerror(tag, ERR_BADBUF);
+			if (!request_valid(tag, &b))
 				return b.size;
-			}
-			if (b.offset != b.size) {
-				m9p_rerror(tag, ERR_DATALEFT);
-				return b.size;
-			}
 
 			if (versionlen < 2 || version[0] != '9' || version[1] != 'P')
 				rversion = "unknown";
@@ -113,7 +130,6 @@ uint32_t m9p_feed(struct m9p *ctx, uint8_t *buf, uint32_t buf_size) {
 			uint32_t fid, afid;
 			uint16_t unamelen, anamelen;
 			char *uname, *aname;
-			struct m9p_fid *fd;
 
 			(void) uname, (void) aname;
 			(void) unamelen, (void) anamelen;
@@ -122,14 +138,8 @@ uint32_t m9p_feed(struct m9p *ctx, uint8_t *buf, uint32_t buf_size) {
 			afid = read32(&b);
 			uname = read_str(&b, &unamelen);
 			aname = read_str(&b, &anamelen);
-			if (b.error) {
-				m9p_rerror(tag, ERR_BADBUF);
+			if (!request_valid(tag, &b))
 				return b.size;
-			}
-			if (b.offset != b.size) {
-				m9p_rerror(tag, ERR_DATALEFT);
-				return b.size;
-			}
 
 			if (afid != NOFID) {
 				m9p_rerror(tag, ERR_NOAUTH);
@@ -140,19 +150,20 @@ uint32_t m9p_feed(struct m9p *ctx, uint8_t *buf, uint32_t buf_size) {
 				return b.size;
 			}
 
-			fd = m9p_get_fid(ctx, fid, 1);
+			if (m9p_get_fid(ctx, fid, 0)) {
+				m9p_rerror(tag, ERR_FIDUSED);
+				return b.size;
+			}
+
+			struct m9p_fid *fd = m9p_alloc_fid(ctx, fid);
 			if (!fd) {
 				m9p_rerror(tag, ERR_NOFIDS);
 				return b.size;
 			}
-			if (fd->node) {
-				m9p_rerror(tag, ERR_FIDUSED);
-				return b.size;
-			}
-			fd->node = ctx->root;
-			fd->open = M9P_OCLOSED;
+			m9p_set_fid_node(fd, ctx->root);
+			m9p_set_tag_fid(tag, fd);
 
-			m9p_rattach(tag, fd->node);
+			m9p_rattach(tag);
 			return b.size;
 		}
 
@@ -161,17 +172,11 @@ uint32_t m9p_feed(struct m9p *ctx, uint8_t *buf, uint32_t buf_size) {
 			struct m9p_tag *oldtag = NULL;
 
 			oldtagnum = read16(&b);
-			if (b.error) {
-				m9p_rerror(tag, ERR_BADBUF);
+			if (!request_valid(tag, &b))
 				return b.size;
-			}
-			if (b.offset != b.size) {
-				m9p_rerror(tag, ERR_DATALEFT);
-				return b.size;
-			}
 
 			oldtag = m9p_get_tag(ctx, oldtagnum, 0);
-			if (oldtag || oldtag == tag) {
+			if (oldtag && oldtag != tag) {
 				tag->flush_target = oldtag;
 				oldtag->flushed = 1;
 				if (oldtag->fid && oldtag->fid->node && oldtag->fid->node->api->flush) {
@@ -209,9 +214,12 @@ uint32_t m9p_feed(struct m9p *ctx, uint8_t *buf, uint32_t buf_size) {
 				return b.size;
 			}
 
-			tag->fid = m9p_get_fid(ctx, fid, 0);
-			if (!tag->fid || !tag->fid->node) {
-				m9p_rerror(tag, ERR_BADFID);
+			if (!bind_fid(tag, fid))
+				return b.size;
+
+			if (tag->fid->open != M9P_OCLOSED ||
+			    (fid == newfid && tag->fid->refcnt > 2)) {
+				m9p_rerror(tag, "fid in use");
 				return b.size;
 			}
 
@@ -273,14 +281,8 @@ uint32_t m9p_feed(struct m9p *ctx, uint8_t *buf, uint32_t buf_size) {
 				rqid[nrqid++] = node;
 			}
 
-			if (b.error) {
-				m9p_rerror(tag, ERR_BADBUF);
+			if (!request_valid(tag, &b))
 				return b.size;
-			}
-			if (b.offset != b.size) {
-				m9p_rerror(tag, ERR_DATALEFT);
-				return b.size;
-			}
 
 			/* No successful pathname elements. */
 			if (err && nrqid == 0) {
@@ -290,14 +292,18 @@ uint32_t m9p_feed(struct m9p *ctx, uint8_t *buf, uint32_t buf_size) {
 
 			/* Commit only after a complete walk. */
 			if (nrqid == nwname) {
-				newfd = m9p_get_fid(ctx, newfid, 1);
-				if (!newfd) {
-					m9p_rerror(tag, ERR_NOFIDS);
-					return b.size;
+				if (fid == newfid) {
+					newfd = tag->fid;
+				} else {
+					newfd = m9p_alloc_fid(ctx, newfid);
+
+					if (!newfd) {
+						m9p_rerror(tag, ERR_NOFIDS);
+						return b.size;
+					}
 				}
 
-				newfd->node = node;
-				newfd->open = M9P_OCLOSED;
+				m9p_set_fid_node(newfd, node);
 			}
 
 			m9p_rwalk(tag, nrqid, rqid);
@@ -310,24 +316,11 @@ uint32_t m9p_feed(struct m9p *ctx, uint8_t *buf, uint32_t buf_size) {
 
 			fid = read32(&b);
 			mode = read8(&b);
-			if (b.error) {
-				m9p_rerror(tag, ERR_BADBUF);
+			if (!request_valid(tag, &b))
 				return b.size;
-			}
-			if (b.offset != b.size) {
-				m9p_rerror(tag, ERR_DATALEFT);
-				return b.size;
-			}
 
-			tag->fid = m9p_get_fid(ctx, fid, 0);
-			if (!tag->fid) {
-				m9p_rerror(tag, ERR_NOENT);
+			if (!bind_fid(tag, fid))
 				return b.size;
-			}
-			if (!tag->fid->node) {
-				m9p_rerror(tag, ERR_BADFID);
-				return b.size;
-			}
 			if (!check_open_perm(tag->fid->node, mode)) {
 				m9p_rerror(tag, ERR_PERM);
 				return b.size;
@@ -347,24 +340,12 @@ uint32_t m9p_feed(struct m9p *ctx, uint8_t *buf, uint32_t buf_size) {
 			uint32_t fid;
 
 			fid = read32(&b);
-			if (b.error) {
-				m9p_rerror(tag, ERR_BADBUF);
+			if (!request_valid(tag, &b))
 				return b.size;
-			}
-			if (b.offset != b.size) {
-				m9p_rerror(tag, ERR_DATALEFT);
-				return b.size;
-			}
 
-			tag->fid = m9p_get_fid(ctx, fid, 0);
-			if (!tag->fid) {
-				m9p_rerror(tag, ERR_NOENT);
+			if (!bind_fid(tag, fid))
 				return b.size;
-			}
-			if (!tag->fid->node) {
-				m9p_rerror(tag, ERR_BADFID);
-				return b.size;
-			}
+			m9p_clunk_fid(tag->fid);
 			if (tag->fid->node->api->clunk) {
 				tag->fid->node->api->clunk(tag);
 			} else {
@@ -380,25 +361,12 @@ uint32_t m9p_feed(struct m9p *ctx, uint8_t *buf, uint32_t buf_size) {
 			fid = read32(&b);
 			offset = read64(&b);
 			count = read32(&b);
-			if (b.error) {
-				m9p_rerror(tag, ERR_BADBUF);
+			if (!request_valid(tag, &b))
 				return b.size;
-			}
-			if (b.offset != b.size) {
-				m9p_rerror(tag, ERR_DATALEFT);
-				return b.size;
-			}
 
-			tag->fid = m9p_get_fid(ctx, fid, 0);
-			if (!tag->fid) {
-				m9p_rerror(tag, ERR_NOENT);
+			if (!bind_fid(tag, fid))
 				return b.size;
-			}
-			if (!tag->fid->node) {
-				m9p_rerror(tag, ERR_BADFID);
-				return b.size;
-			}
-			if (tag->fid->open == M9P_OCLOSED) {
+			if (tag->fid->open == M9P_OCLOSED || tag->fid->open == M9P_OCLUNKED) {
 				m9p_rerror(tag, ERR_NOTOPEN);
 				return b.size;
 			}
@@ -424,24 +392,11 @@ uint32_t m9p_feed(struct m9p *ctx, uint8_t *buf, uint32_t buf_size) {
 			offset = read64(&b);
 			count = read32(&b);
 			data = take(&b, count);
-			if (b.error) {
-				m9p_rerror(tag, ERR_BADBUF);
+			if (!request_valid(tag, &b))
 				return b.size;
-			}
-			if (b.offset != b.size) {
-				m9p_rerror(tag, ERR_DATALEFT);
-				return b.size;
-			}
 
-			tag->fid = m9p_get_fid(ctx, fid, 0);
-			if (!tag->fid) {
-				m9p_rerror(tag, ERR_NOENT);
+			if (!bind_fid(tag, fid))
 				return b.size;
-			}
-			if (!tag->fid->node) {
-				m9p_rerror(tag, ERR_BADFID);
-				return b.size;
-			}
 			if (tag->fid->open == M9P_OCLOSED) {
 				m9p_rerror(tag, ERR_NOTOPEN);
 				return b.size;
@@ -464,24 +419,11 @@ uint32_t m9p_feed(struct m9p *ctx, uint8_t *buf, uint32_t buf_size) {
 			uint32_t fid;
 
 			fid = read32(&b);
-			if (b.error) {
-				m9p_rerror(tag, ERR_BADBUF);
+			if (!request_valid(tag, &b))
 				return b.size;
-			}
-			if (b.offset != b.size) {
-				m9p_rerror(tag, ERR_DATALEFT);
-				return b.size;
-			}
 
-			tag->fid = m9p_get_fid(ctx, fid, 0);
-			if (!tag->fid) {
-				m9p_rerror(tag, ERR_NOENT);
+			if (!bind_fid(tag, fid))
 				return b.size;
-			}
-			if (!tag->fid->node) {
-				m9p_rerror(tag, ERR_BADFID);
-				return b.size;
-			}
 
 			m9p_rstat(tag);
 			return b.size;
@@ -493,7 +435,6 @@ uint32_t m9p_feed(struct m9p *ctx, uint8_t *buf, uint32_t buf_size) {
 			uint32_t mode, atime, mtime;
 			uint64_t length;
 
-			struct m9p_fid *fd;
 			int changed = 0;
 
 			fid = read32(&b);
@@ -531,20 +472,11 @@ uint32_t m9p_feed(struct m9p *ctx, uint8_t *buf, uint32_t buf_size) {
 			read_str(&b, &len); /* muid */
 			changed |= len != 0;
 
-			if (b.error) {
-				m9p_rerror(tag, ERR_BADBUF);
+			if (!request_valid(tag, &b))
 				return b.size;
-			}
-			if (b.offset != b.size) {
-				m9p_rerror(tag, ERR_DATALEFT);
-				return b.size;
-			}
 
-			fd = m9p_get_fid(ctx, fid, 0);
-			if (!fd || !fd->node) {
-				m9p_rerror(tag, ERR_BADFID);
+			if (!bind_fid(tag, fid))
 				return b.size;
-			}
 
 			/* Metadata changes are not supported. */
 			if (changed) {
@@ -559,12 +491,12 @@ uint32_t m9p_feed(struct m9p *ctx, uint8_t *buf, uint32_t buf_size) {
 					return b.size;
 				}
 
-				if (fd->node->type & M9P_QDIR) {
+				if (tag->fid->node->type & M9P_QDIR) {
 					m9p_rerror(tag, ERR_ISDIR);
 					return b.size;
 				}
 
-				if (!(fd->node->perm & 02)) {
+				if (!(tag->fid->node->perm & 02)) {
 					m9p_rerror(tag, ERR_PERM);
 					return b.size;
 				}
